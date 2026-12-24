@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -53,6 +54,11 @@ class PersonActivity : Activity() {
 
     private var records: List<VaultLogic.CallRecord> = emptyList()
     private var numberNorm: String = ""
+    // Notes for this person (v1.4.3): the person note plus notes
+    // on single calls. Loaded with the records, refreshed after
+    // every save or delete without rebuilding the whole screen.
+    private var notes: List<VaultLogic.CallNote> = emptyList()
+    private var notesHolder: LinearLayout? = null
     private var timelineDisplays: List<RowDisplay> = emptyList()
 
     // Multi select state (v1.2.0). Positions index into [records]
@@ -106,6 +112,11 @@ class PersonActivity : Activity() {
             Toast.makeText(this, "No calls saved for this number", Toast.LENGTH_SHORT).show()
             finish()
             return
+        }
+        notes = try {
+            helper.notesForPerson(helper.readableDatabase, numberNorm)
+        } catch (e: Exception) {
+            emptyList()
         }
         buildUi()
     }
@@ -276,6 +287,27 @@ class PersonActivity : Activity() {
         }
         root.addView(deleteAll)
 
+        // Notes (v1.4.3): a card for the person note and any
+        // notes on single calls. The holder is refilled in place
+        // after a save or delete, so the timeline keeps its place.
+        val notesHeader = TextView(this).apply {
+            text = "NOTES"
+            textSize = 11f
+            letterSpacing = 0.18f
+            setTextColor(color(R.color.eyebrow))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(20), 0, dp(8))
+        }
+        root.addView(notesHeader)
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = resources.getDrawable(R.drawable.card_rounded, theme)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        notesHolder = holder
+        root.addView(holder)
+        renderNotes()
+
         val header = TextView(this).apply {
             text = "TIMELINE"
             textSize = 11f
@@ -333,10 +365,15 @@ class PersonActivity : Activity() {
             adapter = timelineAdapterLocal
         }
         timelineList = listView
-        // In selection mode a tap toggles the entry; outside it a
-        // tap does nothing, as before.
+        // In selection mode a tap toggles the entry. Outside it a
+        // tap opens the note for that one call (v1.4.3). Long
+        // press still enters selection, as before.
         listView.setOnItemClickListener { _, _, position, _ ->
-            if (selecting) toggleSelection(position)
+            if (selecting) {
+                toggleSelection(position)
+            } else {
+                records.getOrNull(position)?.let { openCallNoteEditor(it) }
+            }
         }
         // Long press enters selection mode with that entry chosen
         // (the standard pattern), or toggles it like a tap when
@@ -351,6 +388,234 @@ class PersonActivity : Activity() {
         }
         root.addView(listView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+    }
+
+    // ------------------------------------------------------------- Notes
+
+    /** Refill the notes card from [notes]. UI thread only. */
+    private fun renderNotes() {
+        val holder = notesHolder ?: return
+        holder.removeAllViews()
+        val personNote = notes.firstOrNull { it.callKey.isEmpty() }
+        holder.addView(TextView(this).apply {
+            text = personNote?.body ?: "No note for this person yet."
+            textSize = 15f
+            setTextColor(color(if (personNote == null) R.color.muted else R.color.text))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        holder.addView(TextView(this).apply {
+            text = if (personNote == null) "Add a note" else "Edit note"
+            textSize = 14f
+            typeface = UiKit.mediumTypeface
+            setTextColor(color(R.color.primary))
+            setPadding(0, dp(10), dp(12), dp(4))
+            isClickable = true
+            isFocusable = true
+            pressFeedback()
+            setOnClickListener { openPersonNoteEditor(personNote) }
+        })
+        val callNotes = notes.filter { it.callKey.isNotEmpty() }
+        if (callNotes.isNotEmpty()) {
+            holder.addView(TextView(this).apply {
+                text = "NOTES ON CALLS"
+                textSize = 11f
+                letterSpacing = 0.18f
+                setTextColor(color(R.color.eyebrow))
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(14), 0, dp(4))
+            })
+            for (note in callNotes) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(8), 0, dp(8))
+                    isClickable = true
+                    isFocusable = true
+                    pressFeedback()
+                    setOnClickListener {
+                        val record = records.firstOrNull {
+                            VaultLogic.dedupeKey(it) == note.callKey
+                        }
+                        if (record != null) openCallNoteEditor(record)
+                        else openNoteEditor("Call note", note, note.numberNorm, note.callKey)
+                    }
+                }
+                val callDateMs = note.callKey.split("|").getOrNull(1)?.toLongOrNull()
+                row.addView(TextView(this).apply {
+                    text = if (callDateMs != null && callDateMs > 0) {
+                        VaultLogic.formatDateTime(callDateMs)
+                    } else {
+                        "One call"
+                    }
+                    textSize = 12f
+                    setTextColor(color(R.color.muted))
+                })
+                row.addView(TextView(this).apply {
+                    text = note.body
+                    textSize = 15f
+                    setTextColor(color(R.color.text))
+                    setLineSpacing(dp(3).toFloat(), 1f)
+                    setPadding(0, dp(2), 0, 0)
+                })
+                holder.addView(row)
+            }
+        }
+        holder.addView(TextView(this).apply {
+            text = "Tap a call in the timeline to add a note to that call. " +
+                "Search on the main screen finds notes too."
+            textSize = 12f
+            setTextColor(color(R.color.muted))
+            setPadding(0, dp(10), 0, 0)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+    }
+
+    private fun openPersonNoteEditor(existing: VaultLogic.CallNote?) {
+        openNoteEditor("Note for this person", existing, numberNorm, "")
+    }
+
+    private fun openCallNoteEditor(record: VaultLogic.CallRecord) {
+        val key = VaultLogic.dedupeKey(record)
+        val existing = notes.firstOrNull { it.callKey == key }
+        openNoteEditor(
+            "Note for this call",
+            existing,
+            record.numberNorm,
+            key,
+            VaultLogic.typeLabel(record.type) + " call, " +
+                VaultLogic.formatDateTime(record.dateMs)
+        )
+    }
+
+    /**
+     * The note editor: one text box, Save, and a quiet Delete
+     * inside the box area when a note already exists. Saving an
+     * empty note deletes it, and the dialog says so by keeping
+     * Delete visible. All writes run on the vault worker.
+     */
+    private fun openNoteEditor(
+        title: String,
+        existing: VaultLogic.CallNote?,
+        noteNumberNorm: String,
+        callKey: String,
+        subtitle: String? = null
+    ) {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (subtitle != null) {
+            content.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 13f
+                setTextColor(color(R.color.muted))
+                setPadding(0, 0, 0, dp(10))
+            })
+        }
+        val edit = EditText(this).apply {
+            hint = "Write a note"
+            textSize = 15f
+            setTextColor(color(R.color.text))
+            setHintTextColor(color(R.color.muted))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(color(R.color.input_fill))
+                setStroke(dp(1), color(R.color.border))
+            }
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minLines = 3
+            gravity = Gravity.TOP
+            setText(existing?.body ?: "")
+            setSelection(text.length)
+        }
+        content.addView(edit)
+        lateinit var dialog: android.app.Dialog
+        if (existing != null) {
+            content.addView(TextView(this).apply {
+                text = "Delete this note"
+                textSize = 14f
+                setTextColor(color(R.color.red))
+                setPadding(0, dp(14), dp(12), dp(2))
+                isClickable = true
+                isFocusable = true
+                pressFeedback()
+                setOnClickListener {
+                    dialog.dismiss()
+                    deleteNote(existing)
+                }
+            })
+        }
+        dialog = VaultDialog.custom(
+            this, title, content,
+            positiveLabel = "Save",
+            onPositive = {
+                val body = VaultLogic.cleanNoteBody(edit.text.toString())
+                if (body.isEmpty()) {
+                    if (existing != null) deleteNote(existing)
+                } else {
+                    saveNote(existing, noteNumberNorm, callKey, body)
+                }
+            },
+            negativeLabel = "Cancel"
+        )
+    }
+
+    private fun saveNote(
+        existing: VaultLogic.CallNote?,
+        noteNumberNorm: String,
+        callKey: String,
+        body: String
+    ) {
+        VaultExecutor.service.execute {
+            val helper = VaultDb.get(this)
+            val now = System.currentTimeMillis()
+            helper.saveNote(
+                helper.writableDatabase,
+                VaultLogic.CallNote(
+                    id = existing?.id ?: -1L,
+                    numberNorm = noteNumberNorm,
+                    callKey = callKey,
+                    body = body,
+                    createdMs = existing?.createdMs ?: now,
+                    updatedMs = now
+                ),
+                now
+            )
+            val fresh = helper.notesForPerson(helper.readableDatabase, numberNorm)
+            requestNotesBackup()
+            runOnUiThread {
+                notes = fresh
+                renderNotes()
+                Toast.makeText(this, "Note saved", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * A note change alone adds no calls, so the auto backup
+     * throttle would not write for it. Ask for a forced rolling
+     * write instead, when a folder is set, so the note reaches
+     * the backup file promptly.
+     */
+    private fun requestNotesBackup() {
+        try {
+            if (AutoBackup.hasFolder(this)) {
+                AutoBackup.requestImmediateWrite(this)
+                AutoBackupScheduler.schedule(this)
+            }
+        } catch (e: Exception) {
+            // The note is saved in the vault either way.
+        }
+    }
+
+    private fun deleteNote(note: VaultLogic.CallNote) {
+        VaultExecutor.service.execute {
+            val helper = VaultDb.get(this)
+            helper.deleteNote(helper.writableDatabase, note.id)
+            val fresh = helper.notesForPerson(helper.readableDatabase, numberNorm)
+            requestNotesBackup()
+            runOnUiThread {
+                notes = fresh
+                renderNotes()
+                Toast.makeText(this, "Note deleted", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     // ------------------------------------------------------------ Selection

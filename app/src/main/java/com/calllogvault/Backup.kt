@@ -13,8 +13,11 @@ import java.util.zip.ZipOutputStream
 
 /**
  * ZIP backup and restore. Export writes calls.json, calls.csv,
- * calls.xml and README.txt. Import reads calls.json when present and
- * falls back to calls.xml. Everything runs through the Storage Access
+ * calls.xml, notes.json and README.txt. Import reads calls.json
+ * when present and falls back to calls.xml, and merges notes.json
+ * when it is there (v1.4.3). Older app versions ignore the notes
+ * entry, so their restore still works on a new backup. Everything
+ * runs through the Storage Access
  * Framework, so no storage permission is needed.
  */
 object Backup {
@@ -33,6 +36,8 @@ object Backup {
             "calls.xml  : the call log format also used by SMS Backup and Restore.\n" +
             "             It is included so the data stays readable by other tools.\n" +
             "             Other apps restoring this file is not guaranteed.\n" +
+            "notes.json : your notes for people and single calls. Restoring\n" +
+            "             this ZIP in Call Log Vault brings them back too.\n" +
             "README.txt : this file.\n\n" +
             "How to restore:\n" +
             "1. Install Call Log Vault on the phone and allow the call log permission.\n" +
@@ -47,11 +52,16 @@ object Backup {
     }
 
     /**
-     * Write the four backup entries for [records] into an open ZIP
-     * stream. Returns the exact calls.json text written, so the
-     * rolling writer can fingerprint its own write byte for byte.
+     * Write the backup entries for [records] and [notes] into an
+     * open ZIP stream. Returns the exact calls.json text written,
+     * so the rolling writer can fingerprint its own write byte
+     * for byte.
      */
-    fun writeZipEntries(zip: ZipOutputStream, records: List<VaultLogic.CallRecord>): String {
+    fun writeZipEntries(
+        zip: ZipOutputStream,
+        records: List<VaultLogic.CallRecord>,
+        notes: List<VaultLogic.CallNote> = emptyList()
+    ): String {
         val now = System.currentTimeMillis()
         val backupSet = UUID.randomUUID().toString()
         fun entry(name: String, text: String) {
@@ -65,6 +75,7 @@ object Backup {
         entry("calls.json", json)
         entry("calls.csv", VaultLogic.generateCsv(records))
         entry("calls.xml", VaultLogic.generateCallsXml(records, backupSet, now))
+        entry("notes.json", VaultLogic.generateNotesJson(notes, now))
         entry("README.txt", readmeText())
         return json
     }
@@ -74,8 +85,9 @@ object Backup {
         val helper = VaultDb.get(context)
         val db = helper.readableDatabase
         val records = helper.allAscending(db)
+        val notes = helper.allNotes(db)
         context.contentResolver.openOutputStream(uri)?.use { raw: OutputStream ->
-            ZipOutputStream(raw).use { zip -> writeZipEntries(zip, records) }
+            ZipOutputStream(raw).use { zip -> writeZipEntries(zip, records, notes) }
         } ?: throw IllegalStateException("Could not open the chosen file for writing")
         return records.size
     }
@@ -84,13 +96,16 @@ object Backup {
     fun importZip(context: Context, uri: Uri): ImportResult {
         var jsonText: String? = null
         var xmlText: String? = null
+        var notesText: String? = null
         try {
             context.contentResolver.openInputStream(uri)?.use { raw: InputStream ->
                 ZipInputStream(raw).use { zip ->
                     var entry = zip.nextEntry
                     while (entry != null) {
                         val name = entry.name.substringAfterLast('/')
-                        if (name.equals("calls.json", true) || name.equals("calls.xml", true)) {
+                        if (name.equals("calls.json", true) || name.equals("calls.xml", true) ||
+                            name.equals("notes.json", true)
+                        ) {
                             val buf = ByteArrayOutputStream()
                             val chunk = ByteArray(8192)
                             while (true) {
@@ -99,7 +114,11 @@ object Backup {
                                 buf.write(chunk, 0, n)
                             }
                             val text = buf.toString("UTF-8")
-                            if (name.equals("calls.json", true)) jsonText = text else xmlText = text
+                            when {
+                                name.equals("calls.json", true) -> jsonText = text
+                                name.equals("notes.json", true) -> notesText = text
+                                else -> xmlText = text
+                            }
                         }
                         zip.closeEntry()
                         entry = zip.nextEntry
@@ -160,6 +179,15 @@ object Backup {
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+        // Notes ride along (v1.4.3). A notes entry that cannot be
+        // read never fails the call restore that already landed.
+        if (notesText != null) {
+            try {
+                helper.importNotes(db, VaultLogic.parseNotesJson(notesText!!))
+            } catch (e: Exception) {
+                // Calls are restored; notes stay as they were.
+            }
         }
         return ImportResult(added, skipped, records.size)
     }
@@ -408,6 +436,7 @@ object AutoBackup {
 
         val helper = VaultDb.get(context)
         val records = helper.allAscending(helper.readableDatabase)
+        val notes = helper.allNotes(helper.readableDatabase)
 
         var stream: OutputStream? = null
         val storedFile = fileUriString(context)
@@ -428,7 +457,7 @@ object AutoBackup {
         }
 
         val jsonText = stream.use { raw ->
-            ZipOutputStream(raw).use { zip -> Backup.writeZipEntries(zip, records) }
+            ZipOutputStream(raw).use { zip -> Backup.writeZipEntries(zip, records, notes) }
         }
         lastWrittenJsonBytes = jsonText.toByteArray(Charsets.UTF_8)
         return records.size

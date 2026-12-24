@@ -6,6 +6,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Pure logic for Call Log Vault. No Android imports in this file, so the
@@ -21,6 +22,22 @@ object VaultLogic {
     const val TYPE_VOICEMAIL = 4
     const val TYPE_REJECTED = 5
     const val TYPE_BLOCKED = 6
+
+    /**
+     * The one support page address (v1.4.3). It lives here, in the
+     * pure logic file, so the JVM tests can pin the host: the old
+     * tunnel address died with its server and must never return.
+     * MainActivity.SUPPORT_URL points at this constant.
+     */
+    const val SUPPORT_URL = "https://arjun-gulati.github.io/#calllogvault"
+
+    /** Host part of a URL, or empty when there is none. Pure string work. */
+    fun supportUrlHost(url: String): String {
+        val afterScheme = url.substringAfter("://", "")
+        if (afterScheme.isEmpty()) return ""
+        return afterScheme.substringBefore('/').substringBefore('#')
+            .substringBefore('?').substringBefore(':').lowercase(Locale.ROOT)
+    }
 
     data class CallRecord(
         val numberRaw: String,
@@ -1030,6 +1047,374 @@ object VaultLogic {
      */
     fun shouldShowWhatsNew(lastShownVersion: Int, currentVersion: Int): Boolean =
         lastShownVersion != currentVersion
+
+
+    // ------------------------------------------------------ Insights (v1.4.3)
+
+    /**
+     * One month of the trend: calls, missed calls and talk time.
+     * Month is 1 to 12. The label reads like "Jan 2026".
+     */
+    data class MonthTrend(
+        val label: String,
+        val year: Int,
+        val month: Int,
+        val calls: Int,
+        val missed: Int,
+        val talkSec: Long
+    )
+
+    /** One person in the Insights lists. Only built when privacy allows it. */
+    data class PersonInsight(
+        val displayName: String,
+        val numberRaw: String,
+        val numberNorm: String,
+        val callCount: Int,
+        val talkSec: Long
+    )
+
+    /**
+     * Everything the Insights page shows, computed in one pass over
+     * the vault records. Weekday lists run Monday first (index 0)
+     * to Sunday (index 6). Hour lists run 0 to 23. A busiest index
+     * of -1 means there is nothing to name yet (empty vault, or no
+     * missed calls for the missed pair).
+     */
+    data class Insights(
+        val totalCalls: Int,
+        val totalTalkSec: Long,
+        val incoming: Int,
+        val outgoing: Int,
+        val missed: Int,
+        val rejected: Int,
+        val blocked: Int,
+        val voicemail: Int,
+        val other: Int,
+        val averageTalkSec: Long,
+        val longestCallSec: Long,
+        val missedPercent: Int,
+        val weekdayCalls: List<Int>,
+        val busiestWeekdayIndex: Int,
+        val busiestWeekdayCalls: Int,
+        val hourCalls: List<Int>,
+        val busiestHour: Int,
+        val busiestHourCalls: Int,
+        val missedByWeekday: List<Int>,
+        val busiestMissedWeekdayIndex: Int,
+        val missedByHour: List<Int>,
+        val busiestMissedHour: Int,
+        val monthlyTrend: List<MonthTrend>,
+        val mostCalled: List<PersonInsight>,
+        val topTalkPeople: List<PersonInsight>
+    )
+
+    /**
+     * Per person Insights lists follow both privacy toggles
+     * (v1.4.0): hiding call details, or hiding the People menu,
+     * hides most called and top talk people too. Vault wide
+     * totals stay, the same line the drawer stats already draw.
+     */
+    fun shouldShowPeopleInInsights(showCallDetails: Boolean, showPeopleMenu: Boolean): Boolean =
+        showCallDetails && showPeopleMenu
+
+    private val MONTH_NAMES = listOf(
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    )
+
+    val WEEKDAY_NAMES = listOf(
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+    )
+
+    /** "9 AM" style label for an hour of day, 0 to 23. */
+    fun hourLabel(hour: Int): String = when {
+        hour < 0 || hour > 23 -> ""
+        hour == 0 -> "12 AM"
+        hour < 12 -> hour.toString() + " AM"
+        hour == 12 -> "12 PM"
+        else -> (hour - 12).toString() + " PM"
+    }
+
+    private fun busiestIndex(counts: List<Int>): Int {
+        var best = -1
+        var bestCount = 0
+        for (i in counts.indices) {
+            if (counts[i] > bestCount) {
+                bestCount = counts[i]
+                best = i
+            }
+        }
+        return best
+    }
+
+    /**
+     * Aggregate the whole vault for the Insights page. Read only:
+     * no record is changed, merged or dropped. The monthly trend
+     * covers the 12 months ending with the newest saved call,
+     * zero months included, so the shape stays honest. People
+     * lists are empty unless [includePeople] is true, decided by
+     * the caller through [shouldShowPeopleInInsights]. Callers run
+     * this off the UI thread; it is one pass plus the existing
+     * people grouping.
+     */
+    fun computeInsights(
+        records: List<CallRecord>,
+        includePeople: Boolean,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Insights {
+        var incoming = 0
+        var outgoing = 0
+        var missed = 0
+        var rejected = 0
+        var blocked = 0
+        var voicemail = 0
+        var other = 0
+        var totalTalk = 0L
+        var talkCalls = 0
+        var longest = 0L
+        val weekday = IntArray(7)
+        val hours = IntArray(24)
+        val missedWeekday = IntArray(7)
+        val missedHours = IntArray(24)
+        // Month key year * 12 + (month - 1), so months sort and step cleanly.
+        val monthCalls = HashMap<Int, Int>()
+        val monthMissed = HashMap<Int, Int>()
+        val monthTalk = HashMap<Int, Long>()
+        var newestMonthKey = Int.MIN_VALUE
+        val cal = Calendar.getInstance(timeZone)
+        for (r in records) {
+            when (r.type) {
+                TYPE_INCOMING -> incoming++
+                TYPE_OUTGOING -> outgoing++
+                TYPE_MISSED -> missed++
+                TYPE_VOICEMAIL -> voicemail++
+                TYPE_REJECTED -> rejected++
+                TYPE_BLOCKED -> blocked++
+                else -> other++
+            }
+            if (r.durationSec > 0) {
+                totalTalk += r.durationSec
+                talkCalls++
+                if (r.durationSec > longest) longest = r.durationSec
+            }
+            cal.timeInMillis = r.dateMs
+            // Calendar Sunday is 1, Saturday is 7. Monday first index:
+            val weekdayIndex = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+            val hour = cal.get(Calendar.HOUR_OF_DAY)
+            weekday[weekdayIndex]++
+            hours[hour]++
+            if (r.type == TYPE_MISSED) {
+                missedWeekday[weekdayIndex]++
+                missedHours[hour]++
+            }
+            val monthKey = cal.get(Calendar.YEAR) * 12 + cal.get(Calendar.MONTH)
+            monthCalls[monthKey] = (monthCalls[monthKey] ?: 0) + 1
+            if (r.type == TYPE_MISSED) {
+                monthMissed[monthKey] = (monthMissed[monthKey] ?: 0) + 1
+            }
+            if (r.durationSec > 0) {
+                monthTalk[monthKey] = (monthTalk[monthKey] ?: 0L) + r.durationSec
+            }
+            if (monthKey > newestMonthKey) newestMonthKey = monthKey
+        }
+        val trend = ArrayList<MonthTrend>()
+        if (records.isNotEmpty()) {
+            for (key in newestMonthKey - 11..newestMonthKey) {
+                val year = key / 12
+                val month = key % 12 + 1
+                trend.add(
+                    MonthTrend(
+                        label = MONTH_NAMES[month - 1] + " " + year,
+                        year = year,
+                        month = month,
+                        calls = monthCalls[key] ?: 0,
+                        missed = monthMissed[key] ?: 0,
+                        talkSec = monthTalk[key] ?: 0L
+                    )
+                )
+            }
+        }
+        val peopleInsights: List<PersonInsight> = if (includePeople) {
+            groupPeople(records).map {
+                PersonInsight(
+                    displayName = it.displayName,
+                    numberRaw = it.numberRaw,
+                    numberNorm = it.numberNorm,
+                    callCount = it.callCount,
+                    talkSec = it.totalDurationSec
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val weekdayList = weekday.toList()
+        val hourList = hours.toList()
+        val missedWeekdayList = missedWeekday.toList()
+        val missedHourList = missedHours.toList()
+        val busiestWeekday = busiestIndex(weekdayList)
+        val busiestHour = busiestIndex(hourList)
+        return Insights(
+            totalCalls = records.size,
+            totalTalkSec = totalTalk,
+            incoming = incoming,
+            outgoing = outgoing,
+            missed = missed,
+            rejected = rejected,
+            blocked = blocked,
+            voicemail = voicemail,
+            other = other,
+            averageTalkSec = if (talkCalls > 0) totalTalk / talkCalls else 0L,
+            longestCallSec = longest,
+            missedPercent = if (records.isEmpty()) 0
+                else ((missed * 100.0) / records.size + 0.5).toInt(),
+            weekdayCalls = weekdayList,
+            busiestWeekdayIndex = busiestWeekday,
+            busiestWeekdayCalls = if (busiestWeekday >= 0) weekdayList[busiestWeekday] else 0,
+            hourCalls = hourList,
+            busiestHour = busiestHour,
+            busiestHourCalls = if (busiestHour >= 0) hourList[busiestHour] else 0,
+            missedByWeekday = missedWeekdayList,
+            busiestMissedWeekdayIndex = busiestIndex(missedWeekdayList),
+            missedByHour = missedHourList,
+            busiestMissedHour = busiestIndex(missedHourList),
+            monthlyTrend = trend,
+            mostCalled = peopleInsights
+                .sortedWith(compareByDescending<PersonInsight> { it.callCount }
+                    .thenByDescending { it.talkSec }
+                    .thenBy { it.displayName.lowercase(Locale.ROOT) })
+                .take(5),
+            topTalkPeople = peopleInsights
+                .sortedWith(compareByDescending<PersonInsight> { it.talkSec }
+                    .thenByDescending { it.callCount }
+                    .thenBy { it.displayName.lowercase(Locale.ROOT) })
+                .take(5)
+        )
+    }
+
+    // -------------------------------------------------------- Notes (v1.4.3)
+
+    /**
+     * One note. An empty [callKey] means the note belongs to the
+     * person ([numberNorm]); a set [callKey] is the dedupe key of
+     * the one call it belongs to. Notes never change the call
+     * itself, so sync, dedupe and tombstones are untouched.
+     */
+    data class CallNote(
+        val id: Long = -1L,
+        val numberNorm: String,
+        val callKey: String = "",
+        val body: String,
+        val createdMs: Long,
+        val updatedMs: Long
+    )
+
+    const val MAX_NOTE_CHARS = 2000
+
+    /** Trim a note and cap its length. Empty after this means do not save. */
+    fun cleanNoteBody(raw: String): String = raw.trim().take(MAX_NOTE_CHARS)
+
+    /** Note search: plain substring, any case. Empty query matches nothing here. */
+    fun noteMatchesQuery(note: CallNote, query: String): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return false
+        return note.body.lowercase(Locale.ROOT).contains(q.lowercase(Locale.ROOT))
+    }
+
+    /** Which people and which calls a note search hit. */
+    data class NoteSearchMatch(
+        val numberNorms: Set<String>,
+        val callKeys: Set<String>
+    )
+
+    fun noteSearchMatch(notes: List<CallNote>, query: String): NoteSearchMatch {
+        val numbers = HashSet<String>()
+        val keys = HashSet<String>()
+        for (n in notes) {
+            if (!noteMatchesQuery(n, query)) continue
+            numbers.add(n.numberNorm)
+            if (n.callKey.isNotEmpty()) keys.add(n.callKey)
+        }
+        return NoteSearchMatch(numbers, keys)
+    }
+
+    /**
+     * Whether a call row should show for a search query once notes
+     * count too: the old name and number match, a person note on
+     * its number, or a note on this exact call. With no query the
+     * note side never widens the list.
+     */
+    fun matchesQueryWithNotes(
+        r: CallRecord,
+        query: String,
+        noteMatch: NoteSearchMatch
+    ): Boolean {
+        if (matchesQuery(r, query)) return true
+        if (query.isBlank()) return false
+        if (dedupeKey(r) in noteMatch.callKeys) return true
+        return noteMatch.numberNorms.any { numbersSamePerson(it, r.numberNorm) }
+    }
+
+    /** Whether a person row should show once notes count too. */
+    fun personMatchesQueryWithNotes(
+        p: PersonSummary,
+        query: String,
+        noteMatch: NoteSearchMatch
+    ): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return true
+        val qDigits = q.filter { it.isDigit() }
+        if (p.displayName.lowercase(Locale.ROOT).contains(q.lowercase(Locale.ROOT))) return true
+        if (qDigits.isNotEmpty() && digitsOnly(p.numberNorm).contains(qDigits)) return true
+        return noteMatch.numberNorms.any { numbersSamePerson(it, p.numberNorm) }
+    }
+
+    /** Notes as JSON for the backup ZIP (notes.json entry). */
+    fun generateNotesJson(notes: List<CallNote>, exportedAtMs: Long): String {
+        val sb = StringBuilder()
+        sb.append("{\n  \"app\": \"Call Log Vault\",\n  \"format_version\": 1,\n  \"exported_at\": ")
+            .append(exportedAtMs).append(",\n  \"count\": ").append(notes.size)
+            .append(",\n  \"notes\": [\n")
+        for ((i, n) in notes.withIndex()) {
+            sb.append("    {\"number_norm\": \"").append(jsonEscape(n.numberNorm))
+                .append("\", \"call_key\": \"").append(jsonEscape(n.callKey))
+                .append("\", \"body\": \"").append(jsonEscape(n.body))
+                .append("\", \"created\": ").append(n.createdMs)
+                .append(", \"updated\": ").append(n.updatedMs).append("}")
+            if (i < notes.size - 1) sb.append(',')
+            sb.append('\n')
+        }
+        sb.append("  ]\n}\n")
+        return sb.toString()
+    }
+
+    /** Read notes.json back. Bad rows are skipped, never fatal. */
+    fun parseNotesJson(json: String): List<CallNote> {
+        val root = try {
+            JsonParser(json).parse() as? Map<*, *>
+        } catch (e: Exception) {
+            null
+        } ?: return emptyList()
+        val items = root["notes"] as? List<*> ?: return emptyList()
+        val out = ArrayList<CallNote>()
+        for (item in items) {
+            val m = item as? Map<*, *> ?: continue
+            val numberNorm = m["number_norm"]?.toString()?.trim().orEmpty()
+            val body = cleanNoteBody(m["body"]?.toString().orEmpty())
+            if (numberNorm.isEmpty() || body.isEmpty()) continue
+            val created = (m["created"] as? Number)?.toLong() ?: 0L
+            val updated = (m["updated"] as? Number)?.toLong() ?: created
+            out.add(
+                CallNote(
+                    numberNorm = numberNorm,
+                    callKey = m["call_key"]?.toString().orEmpty(),
+                    body = body,
+                    createdMs = created,
+                    updatedMs = updated
+                )
+            )
+        }
+        return out
+    }
 
     /** Top right text of a person row: Today or Yesterday, else the short date. */
     fun personRightTop(lastDateMs: Long, nowMs: Long): String {

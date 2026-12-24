@@ -27,8 +27,8 @@ Vibe coded by Arjun to solve his own problem, on his own S24 Ultra.
 
 - The app requests exactly 4 permissions: read call log, write call log (for restore), read contacts (to show names), and receive boot completed (so it restarts after a reboot). Nothing else. There is no internet permission to abuse
 - Every backup is a plain ZIP containing CSV, JSON and XML files. Your data is readable by normal tools, never locked into a weird format
-- Verify the download yourself. SHA-256 of the v1.4.2 APK:
-  `920ca7b329e3925da856191ffda3da926482a9b12e2951ecd361a18dad720f92`
+- Verify the download yourself. SHA-256 of the v1.4.3 APK:
+  `2f4e5561069190af971287843bf1d356b6facc58692fc781abe94c0b0aafa329`
 - The full source code is in this repo (see below). Do not take anyone's word for what the app does, read it
 
 ## Install

@@ -163,6 +163,9 @@ class MainActivity : Activity() {
     private var autoRestoreRowView: LinearLayout? = null
 
     private var allRecords: List<VaultLogic.CallRecord> = emptyList()
+    // Notes for search (v1.4.3). Written on the vault worker when
+    // the vault loads or a search runs, read on both threads.
+    @Volatile private var allNotes: List<VaultLogic.CallNote> = emptyList()
     private var people: List<VaultLogic.PersonSummary> = emptyList()
     private var filter: VaultLogic.Filter = VaultLogic.Filter.ALL
     // People page filter (v1.4.2, issue #18 follow up): its own
@@ -389,6 +392,11 @@ class MainActivity : Activity() {
         updatePermState()
         updateWatchIndicator()
         updateBinRow()
+        // A note may have been added or edited on the person
+        // screen (v1.4.3): with a search on screen, run it again
+        // so note matches are fresh. The rebuild reads notes on
+        // the vault worker, never here.
+        if (query.isNotBlank()) scheduleSearchRebuild()
         // Coming back to the screen is one more chance to catch the
         // pill up with wherever the list really rests (v1.2.6).
         scheduleScrollTopCheck()
@@ -532,7 +540,7 @@ class MainActivity : Activity() {
         }
         pill.addView(searchIcon)
         searchEdit = EditText(this).apply {
-            hint = "Search name or number"
+            hint = "Search name, number or note"
             textSize = 15f
             setSingleLine(true)
             background = null
@@ -956,6 +964,11 @@ class MainActivity : Activity() {
                 setMode(people = true)
             }.first)
         }
+
+        body.addView(drawerRow(R.drawable.ic_nav_insights, "Insights", null) {
+            closeDrawer()
+            startActivity(Intent(this, InsightsActivity::class.java))
+        }.first)
 
         body.addView(eyebrow("BACKUP AND RESTORE"))
         body.addView(drawerRow(R.drawable.ic_nav_backup, "Backup to ZIP", null) {
@@ -3106,8 +3119,11 @@ class MainActivity : Activity() {
                     val totalDur = helper.totalDuration(db)
                     val sysCount = SyncEngine.systemCount(this)
                     val peopleList = VaultLogic.groupPeople(records)
+                    val notes = helper.allNotes(db)
+                    allNotes = notes
                     val built = buildItems(
-                        records, peopleList, peopleMode, filter, query, avatarColors, currentListWidthPx()
+                        records, peopleList, peopleMode, filter, query, avatarColors,
+                        currentListWidthPx(), notes
                     )
                     runOnUiThread {
                         // The list may already be populated by loadVaultOnly:
@@ -3163,8 +3179,11 @@ class MainActivity : Activity() {
                 val totalDur = helper.totalDuration(db)
                 val sysCount = SyncEngine.systemCount(this)
                 val peopleList = VaultLogic.groupPeople(records)
+                val notes = helper.allNotes(db)
+                allNotes = notes
                 val built = buildItems(
-                    records, peopleList, peopleMode, filter, query, avatarColors, currentListWidthPx()
+                    records, peopleList, peopleMode, filter, query, avatarColors,
+                    currentListWidthPx(), notes
                 )
                 runOnUiThread {
                     loadingVault = false
@@ -3226,18 +3245,18 @@ class MainActivity : Activity() {
         activeFilter: VaultLogic.Filter,
         activeQuery: String,
         palette: UiKit.AvatarColors,
-        listWidthPx: Int
+        listWidthPx: Int,
+        notes: List<VaultLogic.CallNote> = allNotes
     ): List<Item> {
         val now = System.currentTimeMillis()
+        // Note matches for this query (v1.4.3), worked out once
+        // here so the row filters stay simple lookups.
+        val noteMatch = VaultLogic.noteSearchMatch(notes, activeQuery)
         return if (mode) {
             val q = activeQuery.trim()
-            val qDigits = q.filter { it.isDigit() }
             val filteredPeople = peopleList.filter { p ->
-                VaultLogic.matchesPersonFilter(p, peopleFilter) && (
-                    q.isEmpty() ||
-                        p.displayName.lowercase(Locale.ROOT).contains(q.lowercase(Locale.ROOT)) ||
-                        (qDigits.isNotEmpty() && VaultLogic.digitsOnly(p.numberNorm).contains(qDigits))
-                )
+                VaultLogic.matchesPersonFilter(p, peopleFilter) &&
+                    VaultLogic.personMatchesQueryWithNotes(p, q, noteMatch)
             }
             filteredPeople.mapIndexed { i, p ->
                 val (initials, bg, fg) = avatarColorsFor(p.displayName, p.numberRaw, p.numberNorm, palette)
@@ -3266,7 +3285,10 @@ class MainActivity : Activity() {
                 Item.Display(display)
             }
         } else {
-            val filtered = VaultLogic.filterCalls(records, activeFilter, activeQuery)
+            val filtered = records.filter {
+                VaultLogic.matchesFilter(it, activeFilter) &&
+                    VaultLogic.matchesQueryWithNotes(it, activeQuery, noteMatch)
+            }
             val out = ArrayList<Item>()
             var lastHeader = ""
             for ((i, r) in filtered.withIndex()) {
@@ -3329,8 +3351,19 @@ class MainActivity : Activity() {
             val mode = peopleMode
             val activeFilter = filter
             VaultExecutor.service.execute {
+                // Fresh notes for this search (v1.4.3), read here
+                // on the worker so a note saved a moment ago on
+                // the person screen is already searchable.
+                val notes = try {
+                    val helper = VaultDb.get(this)
+                    helper.allNotes(helper.readableDatabase)
+                } catch (e: Exception) {
+                    allNotes
+                }
+                allNotes = notes
                 val built = buildItems(
-                    allRecords, people, mode, activeFilter, q, avatarColors, currentListWidthPx()
+                    allRecords, people, mode, activeFilter, q, avatarColors,
+                    currentListWidthPx(), notes
                 )
                 runOnUiThread {
                     if (token == searchToken) applyItems(built)
@@ -3638,7 +3671,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * What's New (v1.4.2): colour coded sections instead of a
+     * What's New (v1.4.3): colour coded sections instead of a
      * plain typed list. Three sections, each with a coloured dot
      * and label plus dotted items, generous spacing, no cramped
      * wall of text. The wording stays in the simplest language,
@@ -3654,19 +3687,16 @@ class MainActivity : Activity() {
 
     private val whatsNewSections: List<WhatsNewSection> = listOf(
         WhatsNewSection("New", R.color.whats_new_new, listOf(
-            "People icons can now show how many calls each person made. Turn it on in the menu under Display, or keep the initial.",
-            "People has new filters: Unknown and Missed calls."
+            "Insights is new. Open it from the menu to see your total talk time, most called people, missed call patterns, busiest day and hour, and how each month looks.",
+            "You can now add notes. Open a person to add a note about them, or tap one call in their list to add a note to that call.",
+            "Search now finds your notes too. Type a word from a note and the right person and call will show up."
         )),
         WhatsNewSection("Better", R.color.whats_new_better, listOf(
-            "On Call Logs, each row shows a big icon for the type of call, and the second line now shows just the number.",
-            "The Unknown filter moved from Call Logs to People, where it now works.",
-            "Switching between Call Logs and People clears the search, and tapping outside the search box closes the keyboard.",
-            "An empty search now says No calls match this search on Call Logs."
+            "The Support the developer button now opens the new support page. The old page had stopped working.",
+            "Notes are saved in your backup ZIP files too, so a restore brings them back."
         )),
         WhatsNewSection("Fixed", R.color.whats_new_fixed, listOf(
-            "If you save a number to your contacts later, old calls from that number now show the name too.",
-            "The side scroller now always disappears after you press the back to top button, and when you change pages.",
-            "Date lines no longer darken when you press and hold them."
+            "Nothing else changed. Your saved calls, Bin and pause settings stay exactly as they were."
         ))
     )
 
@@ -3927,7 +3957,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        const val SUPPORT_URL = "https://viewing-graphs-requests-peaceful.trycloudflare.com/"
+        const val SUPPORT_URL = VaultLogic.SUPPORT_URL
         private const val SYNC_WEDGE_MS = 120_000L
         private const val SYNC_DIALOG_CAP_MS = 30_000L
         private const val PULL_ARM_DP = 72

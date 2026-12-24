@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.File
 
 /**
  * The vault: this app's own unlimited SQLite store of call records.
@@ -27,8 +28,17 @@ import android.database.sqlite.SQLiteOpenHelper
  * even after the window has ended. A pause with no planned end
  * (v1.2.9) is stored with VaultLogic.OPEN_PAUSE_END_MS as its
  * end_ms; resuming rewrites that to the resume moment.
+ *
+ * Database v4 (app v1.4.3) adds the notes table only: one row
+ * per note, attached to a person (call_key empty) or to one
+ * call (call_key is its dedupe key). The upgrade creates the
+ * new table and its indexes and touches nothing else, so calls,
+ * tombstones, bin and pause windows carry over exactly. Before
+ * the first open that could migrate, get() copies a pre v4
+ * database file aside once (see ensurePreUpgradeBackup), so the
+ * exact pre upgrade bytes stay on the phone.
  */
-class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3) {
+class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -49,6 +59,9 @@ class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3)
         db.execSQL(CREATE_TOMBSTONES)
         db.execSQL(CREATE_BIN)
         db.execSQL(CREATE_PAUSE_WINDOWS)
+        db.execSQL(CREATE_NOTES)
+        db.execSQL(CREATE_NOTES_NUMBER_INDEX)
+        db.execSQL(CREATE_NOTES_CALL_INDEX)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -61,6 +74,14 @@ class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3)
             // deletes made before this version stay tombstone only.
             db.execSQL(CREATE_BIN)
             db.execSQL(CREATE_PAUSE_WINDOWS)
+        }
+        if (oldVersion < 4) {
+            // v4: notes. Additive only. IF NOT EXISTS keeps a
+            // retried upgrade harmless, and no existing table,
+            // row or index is altered in any way.
+            db.execSQL(CREATE_NOTES)
+            db.execSQL(CREATE_NOTES_NUMBER_INDEX)
+            db.execSQL(CREATE_NOTES_CALL_INDEX)
         }
     }
 
@@ -500,6 +521,109 @@ class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3)
         return out
     }
 
+
+    // ------------------------------------------------------------- Notes
+
+    private fun readNote(c: android.database.Cursor): VaultLogic.CallNote =
+        VaultLogic.CallNote(
+            id = c.getLong(c.getColumnIndexOrThrow("_id")),
+            numberNorm = c.getString(c.getColumnIndexOrThrow("number_norm")) ?: "",
+            callKey = c.getString(c.getColumnIndexOrThrow("call_key")) ?: "",
+            body = c.getString(c.getColumnIndexOrThrow("body")) ?: "",
+            createdMs = c.getLong(c.getColumnIndexOrThrow("created_ms")),
+            updatedMs = c.getLong(c.getColumnIndexOrThrow("updated_ms"))
+        )
+
+    /** Every note, newest edit first. Used by search and backup. */
+    fun allNotes(db: SQLiteDatabase): List<VaultLogic.CallNote> {
+        val out = ArrayList<VaultLogic.CallNote>()
+        db.query("notes", null, null, null, null, null, "updated_ms DESC, _id DESC").use { c ->
+            while (c.moveToNext()) out.add(readNote(c))
+        }
+        return out
+    }
+
+    /**
+     * Every note for one person, including notes on their single
+     * calls. A person is the merged number group, so notes saved
+     * under a with or without country code form of the number are
+     * found together, the same widening the person screen uses
+     * for calls. Note counts are small, so this filters in memory
+     * instead of trying to say numbersSamePerson in SQL.
+     */
+    fun notesForPerson(db: SQLiteDatabase, numberNorm: String): List<VaultLogic.CallNote> =
+        allNotes(db).filter { VaultLogic.numbersSamePerson(it.numberNorm, numberNorm) }
+
+    /** The person note for a number, or null. Newest edit wins if several exist. */
+    fun personNote(db: SQLiteDatabase, numberNorm: String): VaultLogic.CallNote? =
+        notesForPerson(db, numberNorm).firstOrNull { it.callKey.isEmpty() }
+
+    /** The note on one call, or null. */
+    fun noteForCall(db: SQLiteDatabase, callKey: String): VaultLogic.CallNote? {
+        db.query(
+            "notes", null, "call_key = ?", arrayOf(callKey),
+            null, null, "updated_ms DESC, _id DESC"
+        ).use { c ->
+            return if (c.moveToFirst()) readNote(c) else null
+        }
+    }
+
+    /**
+     * Save one note: insert when [VaultLogic.CallNote.id] is -1,
+     * else update that row. The body is cleaned here too, so an
+     * empty note can never land. Returns the row id, or -1 when
+     * there was nothing to save.
+     */
+    fun saveNote(db: SQLiteDatabase, note: VaultLogic.CallNote, nowMs: Long): Long {
+        val body = VaultLogic.cleanNoteBody(note.body)
+        if (body.isEmpty() || note.numberNorm.isBlank()) return -1L
+        val cv = ContentValues()
+        cv.put("number_norm", note.numberNorm)
+        cv.put("call_key", note.callKey)
+        cv.put("body", body)
+        cv.put("updated_ms", nowMs)
+        return if (note.id >= 0) {
+            if (db.update("notes", cv, "_id = ?", arrayOf(note.id.toString())) > 0) note.id else -1L
+        } else {
+            cv.put("created_ms", if (note.createdMs > 0) note.createdMs else nowMs)
+            db.insert("notes", null, cv)
+        }
+    }
+
+    /** Delete one note by id. Calls are never touched by this. */
+    fun deleteNote(db: SQLiteDatabase, noteId: Long): Int =
+        db.delete("notes", "_id = ?", arrayOf(noteId.toString()))
+
+    /**
+     * Merge notes from a backup file. A note is skipped when the
+     * same attachment already holds the same text, so restoring
+     * the same ZIP twice adds nothing the second time. Existing
+     * notes are never edited or removed by an import. Returns
+     * how many were added. Call inside no transaction; this runs
+     * its own.
+     */
+    fun importNotes(db: SQLiteDatabase, notes: List<VaultLogic.CallNote>): Int {
+        if (notes.isEmpty()) return 0
+        val existing = HashSet<String>()
+        for (n in allNotes(db)) {
+            existing.add(n.numberNorm + "|" + n.callKey + "|" + n.body)
+        }
+        var added = 0
+        db.beginTransaction()
+        try {
+            for (n in notes) {
+                val key = n.numberNorm + "|" + n.callKey + "|" + n.body
+                if (!existing.add(key)) continue
+                val now = if (n.updatedMs > 0) n.updatedMs else System.currentTimeMillis()
+                if (saveNote(db, n.copy(id = -1L), now) >= 0) added++
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return added
+    }
+
     companion object {
         /**
          * The stored name counts as unknown exactly when
@@ -530,6 +654,21 @@ class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3)
                 "subscription_id TEXT NOT NULL DEFAULT '', " +
                 "deleted_at INTEGER NOT NULL)"
 
+        private const val CREATE_NOTES =
+            "CREATE TABLE IF NOT EXISTS notes (" +
+                "_id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "number_norm TEXT NOT NULL, " +
+                "call_key TEXT NOT NULL DEFAULT '', " +
+                "body TEXT NOT NULL, " +
+                "created_ms INTEGER NOT NULL, " +
+                "updated_ms INTEGER NOT NULL)"
+
+        private const val CREATE_NOTES_NUMBER_INDEX =
+            "CREATE INDEX IF NOT EXISTS idx_notes_number ON notes(number_norm)"
+
+        private const val CREATE_NOTES_CALL_INDEX =
+            "CREATE INDEX IF NOT EXISTS idx_notes_call ON notes(call_key)"
+
         private const val CREATE_PAUSE_WINDOWS =
             "CREATE TABLE IF NOT EXISTS pause_windows (" +
                 "_id INTEGER PRIMARY KEY AUTOINCREMENT, " +
@@ -539,7 +678,60 @@ class VaultDb(context: Context) : SQLiteOpenHelper(context, "vault.db", null, 3)
         @Volatile private var instance: VaultDb? = null
         fun get(context: Context): VaultDb {
             return instance ?: synchronized(this) {
-                instance ?: VaultDb(context.applicationContext).also { instance = it }
+                instance ?: run {
+                    // Before the first open that could run the v4
+                    // migration, keep one copy of the pre upgrade
+                    // database file. Best effort only: a failed
+                    // copy must never block the vault, and the
+                    // migration itself is additive.
+                    ensurePreUpgradeBackup(context.applicationContext)
+                    VaultDb(context.applicationContext).also { instance = it }
+                }
+            }
+        }
+
+        /**
+         * Copy vault.db aside once when it still carries a pre v4
+         * version, so the exact bytes from before the notes
+         * upgrade stay in the app private folder as
+         * vault.db.pre-notes.bak. Runs before any database open in
+         * this process (the singleton is not built yet), never
+         * overwrites an earlier copy, and swallows every failure:
+         * the backup is a safety net, not a gate.
+         */
+        private fun ensurePreUpgradeBackup(context: Context) {
+            try {
+                val dbFile = context.getDatabasePath("vault.db")
+                if (!dbFile.exists() || dbFile.length() == 0L) return
+                val backupFile = File(dbFile.parentFile, "vault.db.pre-notes.bak")
+                if (backupFile.exists()) return
+                var version = -1
+                try {
+                    val probe = SQLiteDatabase.openDatabase(
+                        dbFile.path, null, SQLiteDatabase.OPEN_READONLY
+                    )
+                    try {
+                        version = probe.version
+                    } finally {
+                        probe.close()
+                    }
+                } catch (e: Exception) {
+                    // Unreadable probe: still copy. The copy is the
+                    // point, and version unknown is not a reason
+                    // to skip it. A v4 file that fails the probe
+                    // would be copied needlessly, which is harmless.
+                    version = -1
+                }
+                if (version >= 4) return
+                val tmp = File(dbFile.parentFile, "vault.db.pre-notes.bak.tmp")
+                dbFile.inputStream().use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!tmp.renameTo(backupFile)) {
+                    tmp.delete()
+                }
+            } catch (e: Exception) {
+                // Never block the vault on the safety copy.
             }
         }
     }
